@@ -26,6 +26,7 @@ Mobile-Strategie: Library + Capture sind first-class, alles andere ist desktop-f
 | `docs/PRD.md`        | English version |
 | `docs/ROADMAP.md`    | Aktueller Phasen-Plan + abgeschlossene Phasen |
 | `docs/MOBILE.md`     | Mobile-Contract: was Phone-fähig ist und was nicht |
+| `docs/native-browser-youtube-insights.md` | Vertrag für native YouTube-Zusammenfassungs-Clients |
 | `docs/edge-engine.md`| Knowledge-Graph Edge-Score-Logik |
 | `backend/`           | FastAPI + SQLAlchemy + Alembic |
 | `frontend/`          | React + Vite + Tailwind + i18n (DE/EN) + PWA-Manifest |

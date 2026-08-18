@@ -174,3 +174,22 @@ def extension_token(current_user: User = Depends(get_current_user)) -> TokenResp
     """
     long_lived_minutes = 60 * 24 * 365  # 1 year
     return TokenResponse(access_token=create_access_token(current_user.id, expires_minutes=long_lived_minutes))
+
+
+@router.post("/browser-token", response_model=TokenResponse)
+def browser_token(current_user: User = Depends(get_current_user)) -> TokenResponse:
+    """Mint the current native-browser credential.
+
+    Native clients first authenticate with the short-lived login token, then
+    exchange it for this device-stored credential.  The endpoint is separate
+    from the historical extension name so its contract can move to scoped,
+    individually revocable device tokens without changing browser clients.
+    """
+
+    long_lived_minutes = 60 * 24 * 365
+    return TokenResponse(
+        access_token=create_access_token(
+            current_user.id,
+            expires_minutes=long_lived_minutes,
+        )
+    )

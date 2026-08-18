@@ -314,6 +314,15 @@ def _summarize_and_attach(
     card.concise_summary_md = summary.concise_summary_md
     card.detailed_summary_md = summary.detailed_summary_md
     card.key_takeaways_json = summary.key_takeaways
+    if segments and card.source_id:
+        source = db.get(Source, card.source_id)
+        if source is not None:
+            metadata = dict(source.metadata_json or {})
+            metadata["youtube_insights"] = {
+                "chapters": summary.chapters,
+                "key_points": summary.key_points,
+            }
+            source.metadata_json = metadata
     _attach_tags(db, card, summary.tags)
     _attach_entities(db, card, summary.entities)
     _attach_quiz(db, card, summary.quiz_questions)

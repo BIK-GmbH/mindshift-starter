@@ -17,6 +17,8 @@ are certain the source is a video. Return ONLY valid JSON matching this schema:
   "concise_summary_md": "2-3 sentence summary in markdown",
   "detailed_summary_md": "structured markdown summary with section headings",
   "key_takeaways": ["bullet 1", "bullet 2", "..."],
+  "chapters": [{{"start_seconds": 0, "title": "Section title", "summary": "Short grounded summary"}}],
+  "key_points": [{{"start_seconds": 0, "text": "Grounded key point"}}],
   "tags": ["tag-slug" or "Parent/Child", ...],
   "entities": [{{"name": "Concept", "entity_type": "concept|person|product|company|other", "description": "short description"}}],
   "quiz_questions": [{{"question": "...", "answer": "...", "choices": ["plausible distractor 1", "plausible distractor 2", "plausible distractor 3"], "question_type": "open|short|multiple-choice", "difficulty": "easy|medium|hard"}}]
@@ -66,8 +68,12 @@ Rules:
   invent timestamps. If the transcript is short, fewer markers are
   fine, but always at least one in the concise summary.
 - When the transcript has NO `[t=NN]` markers at all, omit them
-  entirely. (This applies to articles, PDFs and other non-time-based
-  sources.)
+  entirely and return empty `chapters` and `key_points` arrays. (This
+  applies to articles, PDFs and other non-time-based sources.)
+- `chapters` and `key_points` may only use a `start_seconds` value copied
+  from one of the provided `[t=NN]` markers. Never infer or invent a time.
+- Chapters must be ordered, non-overlapping topical sections. Key points
+  should identify the most useful individual claims in the source.
 """
 
 
@@ -76,6 +82,8 @@ class SummaryResult:
     concise_summary_md: str
     detailed_summary_md: str
     key_takeaways: list[str]
+    chapters: list[dict]
+    key_points: list[dict]
     tags: list[str]
     entities: list[dict]
     quiz_questions: list[dict]
@@ -109,20 +117,84 @@ def summarize_transcript(
 
     client = OpenAI(api_key=settings.openai_api_key)
 
+    allowed_seconds: set[int] = set()
     if segments:
-        annotated = _annotate_transcript_with_timestamps(segments)
-        truncated = annotated[:60_000]
+        allowed_seconds = _annotated_segment_seconds(segments)
+        chunks = _annotated_transcript_chunks(segments)
     else:
-        truncated = transcript_text[:60_000]
-    user_prompt = f"Title: {title}\n\nTranscript:\n{truncated}"
+        chunks = [transcript_text[:60_000]]
 
     formatted_existing = (
         ", ".join(sorted(existing_top_tags)[:30]) if existing_top_tags else "(none yet)"
     )
     system_prompt = SUMMARY_PROMPT_TEMPLATE.format(existing_top_tags=formatted_existing)
 
+    if len(chunks) == 1:
+        data = _request_summary_json(
+            client,
+            model=settings.openai_model,
+            system_prompt=system_prompt,
+            user_prompt=f"Title: {title}\n\nTranscript:\n{chunks[0]}",
+        )
+    else:
+        partials: list[dict] = []
+        for index, chunk in enumerate(chunks, start=1):
+            partials.append(
+                _request_summary_json(
+                    client,
+                    model=settings.openai_model,
+                    system_prompt=system_prompt,
+                    user_prompt=(
+                        f"Title: {title}\n\n"
+                        f"Transcript part {index} of {len(chunks)}:\n{chunk}"
+                    ),
+                )
+            )
+        merge_prompt = (
+            f"Title: {title}\n\n"
+            "The following JSON objects summarize consecutive transcript "
+            "parts. Merge them into one coherent result, preserve coverage "
+            "from the beginning, middle and end, remove repetition, and only "
+            "reuse timestamps present in these objects:\n"
+            f"{json.dumps(partials, ensure_ascii=False)}"
+        )
+        data = _request_summary_json(
+            client,
+            model=settings.openai_model,
+            system_prompt=system_prompt,
+            user_prompt=merge_prompt,
+        )
+
+    return SummaryResult(
+        concise_summary_md=str(data.get("concise_summary_md", "")).strip(),
+        detailed_summary_md=str(data.get("detailed_summary_md", "")).strip(),
+        key_takeaways=list(data.get("key_takeaways", [])),
+        chapters=_validated_timed_items(
+            data.get("chapters"),
+            allowed_seconds=allowed_seconds,
+            kind="chapter",
+        ),
+        key_points=_validated_timed_items(
+            data.get("key_points"),
+            allowed_seconds=allowed_seconds,
+            kind="key_point",
+        ),
+        tags=[str(t).strip().lower() for t in data.get("tags", []) if t],
+        entities=list(data.get("entities", [])),
+        quiz_questions=list(data.get("quiz_questions", [])),
+        raw=data,
+    )
+
+
+def _request_summary_json(
+    client,
+    *,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> dict:
     response = client.chat.completions.create(
-        model=settings.openai_model,
+        model=model,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -132,16 +204,7 @@ def summarize_transcript(
 
     content = response.choices[0].message.content or "{}"
     data = json.loads(content)
-
-    return SummaryResult(
-        concise_summary_md=str(data.get("concise_summary_md", "")).strip(),
-        detailed_summary_md=str(data.get("detailed_summary_md", "")).strip(),
-        key_takeaways=list(data.get("key_takeaways", [])),
-        tags=[str(t).strip().lower() for t in data.get("tags", []) if t],
-        entities=list(data.get("entities", [])),
-        quiz_questions=list(data.get("quiz_questions", [])),
-        raw=data,
-    )
+    return data if isinstance(data, dict) else {}
 
 
 def _annotate_transcript_with_timestamps(segments: list[dict]) -> str:
@@ -164,3 +227,107 @@ def _annotate_transcript_with_timestamps(segments: list[dict]) -> str:
             lines.append(text)
     return " ".join(lines)
 
+
+def _annotated_transcript_chunks(
+    segments: list[dict],
+    *,
+    target_characters: int = 45_000,
+    maximum_chunks: int = 8,
+) -> list[str]:
+    """Cover a long transcript end-to-end in a bounded map/reduce pass."""
+
+    pieces: list[str] = []
+    for index, segment in enumerate(segments):
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        if index % 5 == 0:
+            try:
+                start = int(float(segment.get("start") or 0))
+            except (TypeError, ValueError):
+                start = 0
+            pieces.append(f"[t={start}] {text}")
+        else:
+            pieces.append(text)
+    if not pieces:
+        return [""]
+
+    total = sum(len(piece) + 1 for piece in pieces)
+    dynamic_target = max(
+        target_characters,
+        (total + maximum_chunks - 1) // maximum_chunks,
+    )
+    chunks: list[str] = []
+    current: list[str] = []
+    current_length = 0
+    for piece in pieces:
+        piece_length = len(piece) + (1 if current else 0)
+        if current and current_length + piece_length > dynamic_target:
+            chunks.append(" ".join(current))
+            current = []
+            current_length = 0
+        current.append(piece)
+        current_length += len(piece) + (1 if len(current) > 1 else 0)
+    if current:
+        chunks.append(" ".join(current))
+    if len(chunks) <= maximum_chunks:
+        return chunks
+    return chunks[: maximum_chunks - 1] + [
+        " ".join(chunks[maximum_chunks - 1 :])
+    ]
+
+
+def _annotated_segment_seconds(segments: list[dict]) -> set[int]:
+    values: set[int] = set()
+    for index, segment in enumerate(segments):
+        if index % 5 != 0:
+            continue
+        try:
+            start = int(float(segment.get("start") or 0))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= start <= 7 * 24 * 60 * 60:
+            values.add(start)
+    return values
+
+
+def _validated_timed_items(
+    raw: object,
+    *,
+    allowed_seconds: set[int],
+    kind: str,
+) -> list[dict]:
+    if not isinstance(raw, list) or not allowed_seconds:
+        return []
+    output: list[dict] = []
+    for item in raw[:64]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            seconds = int(item.get("start_seconds"))
+        except (TypeError, ValueError):
+            continue
+        if seconds not in allowed_seconds:
+            continue
+        if kind == "chapter":
+            title = _compact_text(item.get("title"), maximum=200)
+            summary = _compact_text(item.get("summary"), maximum=2_000)
+            if title and summary:
+                output.append(
+                    {
+                        "start_seconds": seconds,
+                        "title": title,
+                        "summary": summary,
+                    }
+                )
+        else:
+            text = _compact_text(item.get("text"), maximum=2_000)
+            if text:
+                output.append({"start_seconds": seconds, "text": text})
+    return sorted(output, key=lambda item: item["start_seconds"])
+
+
+def _compact_text(value: object, *, maximum: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split()).strip()[:maximum]
